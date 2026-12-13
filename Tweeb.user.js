@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Tweeb
 // @namespace    http://tampermonkey.net/
-// @version      26.09.26
+// @version      13.12.26
 // @description  Tweeb: Userscript for twitter
 // @author       Shinon
 // @match        https://twitter.com/*
@@ -958,25 +958,32 @@ function isEmpty(obj) {
  * @returns
  */
 function getTimelineInstructions(timelineData) {
-  const data = timelineData?.data;
-  if (!data) return null;
+  const root = timelineData?.data;
+  if (!root || typeof root !== "object") return null;
 
-  // A clean waterfall of possible instruction paths using optional chaining
-  return (
-    data.communityResults?.result?.community_media_timeline?.timeline
-      ?.instructions ||
-    data.communityResults?.result?.ranked_community_timeline?.timeline
-      ?.instructions ||
-    data.home?.home_timeline_urt?.instructions ||
-    data.list?.tweets_timeline?.timeline?.instructions ||
-    data.timeline?.timeline?.instructions ||
-    data.search_by_raw_query?.search_timeline?.timeline?.instructions ||
-    data.threaded_conversation_with_injections_v2?.instructions ||
-    data.user?.result?.timeline_v2?.timeline?.instructions ||
-    data.user?.result?.timeline?.timeline?.instructions ||
-    data.viewer?.explore_communities_timeline?.timeline?.instructions ||
-    null
-  );
+  const queue = [{ node: root, depth: 0 }];
+  const MAX_DEPTH = 6;
+
+  while (queue.length > 0) {
+    const { node, depth } = queue.shift();
+
+    if (Array.isArray(node.instructions)) {
+      const first = node.instructions[0];
+      if (!first || (typeof first === "object" && ("type" in first || "__typename" in first))) {
+        return node.instructions;
+      }
+    }
+
+    if (depth >= MAX_DEPTH) continue;
+
+    for (const val of Object.values(node)) {
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        queue.push({ node: val, depth: depth + 1 });
+      }
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -993,6 +1000,7 @@ function timelineExtractor(timelineData, grokSkip = false) {
       timelineData?.data?.search_by_raw_query?.search_timeline &&
       isEmpty(timelineData.data.search_by_raw_query.search_timeline)
     ) {
+      ulog("Cannot extract instructions at all!")
       return;
     }
     ulog("Cannot find instructions for timeline", timelineData);
@@ -1016,25 +1024,12 @@ function timelineExtractor(timelineData, grokSkip = false) {
         }
         return !entry.entryId.startsWith("promoted");
       });
-      // Remove grok.
-      if (!grokSkip) {
-        instruction.entries.forEach((entry) => {
-          if (entry.entryId.startsWith("conversationthread-")) {
-            entry.content.items.forEach((subEntry) => {
-              if (subEntry.entryId.includes("-tweet-")) {
-                subEntry = yeetGrok(subEntry);
-              }
-            });
-            // Yes, all 3 different methods.
-          } else if (entry.entryId.startsWith("tweet-")) {
-            entry = yeetGrok(entry);
-          }
-        });
-      }
       instruction.entries = cleanedEntries;
     }
     newInstructions.push(instruction);
   }
+
+  ulog("Instructions", newInstructions)
 
   // Extract timeline data
 
@@ -1042,9 +1037,12 @@ function timelineExtractor(timelineData, grokSkip = false) {
 
   newInstructions.forEach((instruction) => {
     // 1. Destructure for cleaner variable names
-    const { type, entries, moduleEntryId, moduleItems } = instruction;
-    ulog(type)
+    var { __typename, type, entries, moduleEntryId, module_entry_id, moduleItems } = instruction;
 
+    if (type === undefined) type = __typename;
+    if (moduleEntryId === undefined) moduleEntryId = module_entry_id;
+
+    ulog("InstructionType", type, __typename)
     // 2. Handle AddToModule
     if (type === "TimelineAddToModule") {
       if (moduleEntryId?.split("-").includes("grid")) {
@@ -1060,12 +1058,12 @@ function timelineExtractor(timelineData, grokSkip = false) {
       // Ignore if no entries
       if (!entries || entries.length === 0) return;
 
-      const firstId = entries[0]?.entryId || "";
+      const firstId = entries[0]?.entryId || entries[0]?.entry_id || "";
 
       // A: Profile or Search Grids
       if (
         firstId.includes("grid") && (firstId.startsWith("profile-") ||
-        firstId.startsWith("search-"))
+          firstId.startsWith("search-"))
       ) {
         pushTweetsBundle(entries[0].content.items);
         hasPushedTweets = true;
@@ -1075,7 +1073,7 @@ function timelineExtractor(timelineData, grokSkip = false) {
       // B: Blank Cursors (checks if ALL items are cursors, max 2)
       const isOnlyCursors =
         entries.length <= 2 &&
-        entries.every((e) => e.entryId?.startsWith("cursor-"));
+        entries.every((e) => e.entryId?.startsWith("cursor-") || e.entry_id?.startsWith("cursor-"));
 
       if (isOnlyCursors) {
         if (!hasPushedTweets) {
@@ -1252,19 +1250,21 @@ function smuggleTweetResults(tweet_result) {
  * @returns null if not a tweet, else the tweet object
  */
 function getRealTweetObject(entryItem) {
-  const entryId = entryItem?.entryId || "";
+  const entryId = entryItem?.entryId || entryItem?.entry_id || "";
 
   if (
     entryId.startsWith("tweet-") ||
     entryId.startsWith("profile-grid-") ||
+    entryId.startsWith("profile-photo-grid-") ||
+    entryId.startsWith("profile-video-grid-") ||
     entryId.startsWith("search-grid-")
   ) {
     const baseEntry = entryItem.item || entryItem.content;
-    return smuggleTweetResults(baseEntry?.itemContent?.tweet_results);
+    return smuggleTweetResults(baseEntry?.itemContent?.tweet_results || baseEntry?.content?.tweet_results);
   }
 
   if (entryId.includes("-tweet-")) {
-    return smuggleTweetResults(entryItem.item?.itemContent?.tweet_results);
+    return smuggleTweetResults(entryItem.item?.itemContent?.tweet_results || entryItem.item?.content?.tweet_results);
   }
 
   if (entryItem.result?.__typename?.startsWith("Tweet")) {
@@ -1283,7 +1283,7 @@ function flattenTweetDetail(instructionEntries) {
   if (!Array.isArray(instructionEntries)) return [];
 
   return instructionEntries.flatMap((entry) => {
-    const id = entry?.entryId || "";
+    const id = entry?.entryId || entry?.entry_id || "";
 
     // Identify container modules (threads, related tweets, etc.)
     // It must contain "conversation" or "relatedtweets", but CANNOT contain "-tweet-"
@@ -1291,9 +1291,9 @@ function flattenTweetDetail(instructionEntries) {
       (id.includes("conversation") || id.includes("relatedtweets")) &&
       !id.includes("-tweet-");
 
-    if (isContainer && entry.content?.items) {
+    if (isContainer && (entry?.content?.items || entry?.module_items)) {
       // Recurse and flatten the sub-items
-      return flattenTweetDetail(entry.content.items);
+      return flattenTweetDetail(entry?.content?.items || entry?.module_items);
     }
 
     // If it's a standard tweet, a leaf-node inside a thread, or a cursor, just return it
@@ -1398,9 +1398,16 @@ function solveUserObject(coreResult) {
 }
 
 function extractMediaInfo(extEntity) {
-  if (!extEntity?.media) return [];
+  // Array.isArray(extEntity)
+  ulog("extEntity @ extractMediaInfo", extEntity)
+  var arrayEntities = []
+  if (extEntity?.media) {
+    arrayEntities = extEntity?.media
+  }
+  else if (Array.isArray(extEntity)) arrayEntities = extEntity;
+  if (!arrayEntities) return [];
 
-  return extEntity.media
+  return arrayEntities
     .map((mediaItem) => {
       if (mediaItem.type === "photo") {
         const mediaFinal = {
@@ -1483,13 +1490,19 @@ function solveTweet(tweetItem) {
 
   if (
     tweetContent.retweeted_status_result ||
+    tweetContent.retweeted_status_results ||
+    tweetObject.retweeted_status_results ||
     tweetObject.retweeted_status_result
   ) {
     const rtNode =
       tweetObject.retweeted_status_result ||
+      tweetObject.retweeted_status_results ||
+      tweetContent.retweeted_status_results ||
       tweetContent.retweeted_status_result;
     return solveTweet(rtNode) || null;
   }
+
+  const mediaEntities = tweetContent.extended_entities || tweetObject.media_entities2 || [];
 
   // --- Text & Entity Extraction ---
   let fullText = "";
@@ -1507,7 +1520,10 @@ function solveTweet(tweetItem) {
     rawHashtags = noteResults.entity_set?.hashtags || [];
     rawMentions = noteResults.entity_set?.user_mentions || [];
   } else {
-    fullText = tweetContent.full_text || "";
+    fullText = tweetContent.full_text || tweetObject.details?.full_text || null;
+    if (!fullText) { ulog("No full_text found for", tweetContent.id_str || tweetObject.rest_id, "This might be normal."); return null; }
+
+    // Legacy handling
     tweetContent.entities?.urls?.forEach((url) => {
       fullText = fullText.replace(url.url, url.expanded_url);
     });
@@ -1515,10 +1531,23 @@ function solveTweet(tweetItem) {
       fullText = fullText.replace(media.url, "");
     });
 
-    rawHashtags = tweetContent.entities?.hashtags || [];
+    // Modern graphql crappy handling
+
+
+    tweetObject?.url_entities?.forEach((url) => {
+      fullText = fullText.replace(url.url, url.expanded_url);
+    });
+
+    rawHashtags = tweetContent.entities?.hashtags || tweetObject.details?.hashtag_entities || [];
     rawMentions = tweetContent.entities?.user_mentions || [];
   }
   fullText = fullText.trim();
+  // Stupid media handling. because twitter couldn't be bothered with putting a t.co/<ID> in their new model for the "it has media" thing.
+  const fTextSplit = fullText.split(" ")
+  if (fTextSplit[fTextSplit.length - 1].startsWith("https") && fTextSplit[fTextSplit.length - 1].includes("//t.co/") && mediaEntities) {
+    fTextSplit.pop()
+    fullText = fTextSplit.join(" ")
+  }
 
   // Clean up hashtags and mentions into simple arrays
   const hashtags = rawHashtags.map((h) => h.text);
@@ -1532,6 +1561,7 @@ function solveTweet(tweetItem) {
   let solvedQuote = null;
   const rawQuote =
     tweetObject.quoted_status_result ||
+    tweetObject.quoted_tweet_results ||
     tweetContent.quoted_status_result ||
     tweetObject.nested_quoted_tweet_results ||
     tweetObject.quotedRefResult;
@@ -1562,7 +1592,7 @@ function solveTweet(tweetItem) {
     conversation_id: tweetContent.conversation_id_str || tweetContent.id_str, // Critical for threads
     text: fullText,
     user: solvedUser,
-    media: extractMediaInfo(tweetContent.extended_entities),
+    media: extractMediaInfo(mediaEntities),
     created: tweetContent.created_at
       ? Date.parse(tweetContent.created_at) / 1000
       : null,
@@ -1578,11 +1608,11 @@ function solveTweet(tweetItem) {
     mentions: mentions,
 
     counts: {
-      reply: tweetContent.reply_count || 0,
-      like: tweetContent.favorite_count || 0,
-      retweet: tweetContent.retweet_count || 0,
-      quote: tweetContent.quote_count || 0,
-      bookmarked: tweetContent.bookmark_count || 0,
+      reply: tweetContent.reply_count || tweetObject.counts?.reply_count || 0,
+      like: tweetContent.favorite_count || tweetObject.counts?.favorite_count || 0,
+      retweet: tweetContent.retweet_count || tweetObject.counts?.retweet_count || 0,
+      quote: tweetContent.quote_count || tweetObject.counts?.quote_count || 0,
+      bookmarked: tweetContent.bookmark_count || tweetObject.counts?.bookmark_count || 0,
       views: viewCount,
     },
 
@@ -1602,6 +1632,8 @@ function solveTweet(tweetItem) {
     simpleTweet.media_image_description = tweetObject.post_image_description;
   }
 
+  ulog("simpleTweet", simpleTweet, tweetContent, tweetObject)
+
   return simpleTweet;
 }
 
@@ -1609,7 +1641,7 @@ function extractTweetData(entries) {
   var allTweetsWithMedia = {};
 
   var flattenEntries = flattenTweetDetail(entries);
-  // ulog("flattenEntries", flattenEntries);
+  ulog("flattenEntries", flattenEntries);
 
   flattenEntries.forEach((tweetItem) => {
     var simpleTweet = solveTweet(tweetItem);
@@ -1622,15 +1654,19 @@ function extractTweetData(entries) {
 }
 
 function isParsable(u) {
+
+  const string = u;
+
   return (
-    u.pathname.includes("/graphql/") &&
-    (u.pathname.endsWith("TweetDetail") ||
-      u.pathname.endsWith("UserMedia") ||
-      u.pathname.endsWith("Timeline") ||
-      u.pathname.endsWith("TimelineById") ||
-      u.pathname.endsWith("UserTweets") ||
-      u.pathname.endsWith("ProfileFilter") ||
-      u.pathname.endsWith("AndReplies"))
+    string.includes("/graphql/") &&
+    (string.endsWith("TweetDetail") ||
+      string.endsWith("UserMedia") ||
+      string.endsWith("Timeline") ||
+      string.endsWith("TimelineQuery") ||
+      string.endsWith("TimelineById") ||
+      string.endsWith("UserTweets") ||
+      string.endsWith("ProfileFilter") ||
+      string.endsWith("AndReplies"))
   );
 }
 
@@ -1638,56 +1674,74 @@ function isParsable(u) {
   Xhook: Via regular twitter.
 */
 
+function getHeader(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === "function") return headers.get(name);
+  return headers[name.toLowerCase()] ?? headers[name] ?? null;
+}
+
+function handleRateLimit(response) {
+  const reset = Number(getHeader(response.headers, "x-rate-limit-reset"));
+  const remaining = getHeader(response.headers, "x-rate-limit-remaining");
+  const msLeft = reset ? Math.max(0, (reset - Date.now() / 1000) * 1000) : 0;
+
+  alert(
+    `[Tweeb.user.js] Rate limit exceeded.\nLimits will refresh in: ${
+      msLeft ? humanizeDuration(msLeft, { round: true }) : "unknown"
+    }`,
+  );
+  ulog(
+    "Rate limits",
+    remaining,
+    "Bucket Refilled @ ",
+    reset ? new Date(reset * 1000) : "unknown",
+  );
+}
+
 function xhook_after(request, response) {
-  const u = new URL(request.url);
-  if (request.url && isParsable(u)) {
-    // ulog(u,"Captured")
-    if (response.status == 429) {
-      alert(
-        `[Tweeb.user.js] Rate limit exceeded.\nLimits will refresh in: ${humanizeDuration(
-          (response.headers["x-rate-limit-reset"] - Date.now() / 1000) * 1000,
-          { round: true },
-        )}`,
-      );
-      ulog(
-        "Rate limits",
-        response.headers["x-rate-limit-remaining"],
-        "Bucket Refilled @ ",
-        new Date(response.headers["x-rate-limit-reset"] * 1000),
-      );
-      return;
-    }
-    try {
-      var hometimeline = JSON.parse(response.text);
-    } catch (error) {
-      // dolly up the error to twitter to handle
-      ulog(error);
-      return;
-    }
+  if (!request?.url || !response || response instanceof Error) return;
+
+  let u;
+  try {
+    u = new URL(request.url, location.origin);
+  } catch {
+    return;
+  }
+
+  if (!isParsable(u.pathname)) return;
+
+  if (response.status === 429) {
+    handleRateLimit(response);
+    return;
+  }
+
+  // 1. Fetch API (New X UI): clone & read async so the original Response stays untouched
+  if (typeof response.clone === "function") {
+    response
+      .clone()
+      .text()
+      .then((str) => {
+        if (!str) return;
+        const hometimeline = JSON.parse(str);
+        timelineExtractor(hometimeline);
+      })
+      .catch((error) => ulog("Error (fetch)", error));
+    return;
+  }
+
+  // 2. XMLHttpRequest (Old X UI): read & update synchronously before xhook emits readyState 4
+  const str = typeof response.text === "string" ? response.text : null;
+  if (!str) return;
+
+  try {
+    const hometimeline = JSON.parse(str);
     timelineExtractor(hometimeline);
-    response.text = JSON.stringify(hometimeline);
+    const modified = JSON.stringify(hometimeline);
+    response.text = modified;
+    response.data = modified;
+  } catch (error) {
+    ulog("Error (xhr)", error);
   }
-  if (
-    request.url &&
-    u.pathname.includes("/graphql/") &&
-    u.pathname.endsWith("AudioSpaceById")
-  ) {
-    try {
-      var spaceByIdData = JSON.parse(response.text);
-    } catch (error) {
-      // dolly up the error to twitter to handle
-      ulog(error);
-      return;
-    }
-    if (
-      "data" in Object.keys(spaceByIdData) &&
-      spaceByIdData?.data?.audioSpace?.metadata?.media_key
-    ) {
-      const spaceID = spaceByIdData?.data?.audioSpace?.metadata?.rest_id;
-      SessionSpaceCache[spaceID] = spaceByIdData?.data?.audioSpace;
-    }
-  }
-  return response;
 }
 
 // Used to capture space media ids.
@@ -1701,53 +1755,6 @@ function download_space(spaceId) {
     );
   }
 }
-
-const XHookBlock = `<a href="#none" id="tweebDL" aria-label="Download Media" role="link"
-        class="css-175oi2r r-6koalj r-eqz5dr r-16y2uox r-1habvwh r-cnw61z r-13qz1uu r-1ny4l3l r-1loqt21">
-        <div class="css-175oi2r r-sdzlij r-dnmrzs r-1awozwy r-18u37iz r-1777fci r-xyw6el r-o7ynqc r-6416eg" style="padding:5px;">
-            <div dir="ltr"
-                class="css-146c3p1 r-dnmrzs r-1udh08x r-3s2u2q r-bcqeeo r-1ttztb7 r-qvutc0 r-37j5jr r-adyw6z r-135wba7 r-16dba41 r-dlybji r-nazi8o"
-                style="text-overflow: unset; color: rgb(231, 233, 234);"><span
-                    class="css-1jxf684 r-bcqeeo r-1ttztb7 r-qvutc0 r-poiln3" style="text-overflow: unset;">[DL Tweets] Session</span>
-            </div>
-        </div>
-    </a><a href="#none" id="tweebArchive" aria-label="Download Media" role="link"
-        class="css-175oi2r r-6koalj r-eqz5dr r-16y2uox r-1habvwh r-cnw61z r-13qz1uu r-1ny4l3l r-1loqt21">
-        <div class="css-175oi2r r-sdzlij r-dnmrzs r-1awozwy r-18u37iz r-1777fci r-xyw6el r-o7ynqc r-6416eg" style="padding:5px;">
-            <div dir="ltr"
-                class="css-146c3p1 r-dnmrzs r-1udh08x r-3s2u2q r-bcqeeo r-1ttztb7 r-qvutc0 r-37j5jr r-adyw6z r-135wba7 r-16dba41 r-dlybji r-nazi8o"
-                style="text-overflow: unset; color: rgb(231, 233, 234);"><span
-                    class="css-1jxf684 r-bcqeeo r-1ttztb7 r-qvutc0 r-poiln3" style="text-overflow: unset;">[DL Tweets] Archive</span>
-            </div>
-        </div>
-    </a><a href="#none" id="tweebWipe" aria-label="Download Media" role="link"
-        class="css-175oi2r r-6koalj r-eqz5dr r-16y2uox r-1habvwh r-cnw61z r-13qz1uu r-1ny4l3l r-1loqt21">
-        <div class="css-175oi2r r-sdzlij r-dnmrzs r-1awozwy r-18u37iz r-1777fci r-xyw6el r-o7ynqc r-6416eg" style="padding:5px;">
-            <div dir="ltr"
-                class="css-146c3p1 r-dnmrzs r-1udh08x r-3s2u2q r-bcqeeo r-1ttztb7 r-qvutc0 r-37j5jr r-adyw6z r-135wba7 r-16dba41 r-dlybji r-nazi8o"
-                style="text-overflow: unset; color: rgb(231, 233, 234);"><span
-                    class="css-1jxf684 r-bcqeeo r-1ttztb7 r-qvutc0 r-poiln3" style="text-overflow: unset;">Wipe Session & Archive</span>
-            </div>
-        </div>
-    </a><a href="#none" id="tweebScroll" aria-label="Toggle AutoScroll" role="link"
-        class="css-175oi2r r-6koalj r-eqz5dr r-16y2uox r-1habvwh r-cnw61z r-13qz1uu r-1ny4l3l r-1loqt21">
-        <div class="css-175oi2r r-sdzlij r-dnmrzs r-1awozwy r-18u37iz r-1777fci r-xyw6el r-o7ynqc r-6416eg" style="padding:5px;">
-            <div dir="ltr"
-                class="css-146c3p1 r-dnmrzs r-1udh08x r-3s2u2q r-bcqeeo r-1ttztb7 r-qvutc0 r-37j5jr r-adyw6z r-135wba7 r-16dba41 r-dlybji r-nazi8o"
-                style="text-overflow: unset; color: rgb(231, 233, 234);"><span
-                    class="css-1jxf684 r-bcqeeo r-1ttztb7 r-qvutc0 r-poiln3" style="text-overflow: unset;">Auto Scroll</span>
-            </div>
-        </div>
-    </a><a href="#none" id="tweebScrollRef" aria-label="Toggle AutoScroll With Reference" role="link"
-        class="css-175oi2r r-6koalj r-eqz5dr r-16y2uox r-1habvwh r-cnw61z r-13qz1uu r-1ny4l3l r-1loqt21">
-        <div class="css-175oi2r r-sdzlij r-dnmrzs r-1awozwy r-18u37iz r-1777fci r-xyw6el r-o7ynqc r-6416eg" style="padding:5px;">
-            <div dir="ltr"
-                class="css-146c3p1 r-dnmrzs r-1udh08x r-3s2u2q r-bcqeeo r-1ttztb7 r-qvutc0 r-37j5jr r-adyw6z r-135wba7 r-16dba41 r-dlybji r-nazi8o"
-                style="text-overflow: unset; color: rgb(231, 233, 234);"><span
-                    class="css-1jxf684 r-bcqeeo r-1ttztb7 r-qvutc0 r-poiln3" style="text-overflow: unset;">Auto Scroll [R]</span>
-            </div>
-        </div>
-    </a>`;
 
 function hook_regular_twitter() {
   xhook.after(xhook_after);
@@ -1771,18 +1778,18 @@ function hook_regular_twitter() {
       (u.hostname == "pbs.twimg.com" || u.hostname == "video.twimg.com")
     )
       return new Response();
-    else if (request.url && isParsable(u)) {
+    else if (request.url && isParsable(u.pathname)) {
       var bodyModKind = null;
       var vars = {}
       var container = null;
       if (u.searchParams.get("variables")) {
         bodyModKind = "searchParams";
-        ulog("[searchParams] Modify Params...");
+        // ulog("[searchParams] Modify Params...");
         var vars = JSON.parse(decodeURI(u.searchParams.get("variables")));
       }
       else if (request.body) {
         bodyModKind = "body";
-        ulog("[searchParams] Modify body...");
+        // ulog("[searchParams] Modify body...");
         container = JSON.parse(request.body);
         var vars = container["variables"] || {};
       }
@@ -1792,6 +1799,8 @@ function hook_regular_twitter() {
           if (u.pathname.endsWith("UserMedia") || u.pathname.endsWith("UserPhotoTimeline") || u.pathname.endsWith("HomeTimeline") || u.pathname.endsWith("HomeLatestTimeline")) {
             // Apparently count can be larger.
             vars["count"] = 100;
+          } else if (u.pathname.endsWith("SearchTimeline") && vars["product"] == "Media") {
+            vars["count"] = 40;
           }
         }
         if (vars && "includePromotedContent" in vars) {
@@ -1821,181 +1830,449 @@ function hook_regular_twitter() {
     }
   });
 
-  const currentURL = new URL(document.URL);
-  if (currentURL.host.startsWith("pro.x")) {
-    setupSnackbar();
-    triggerSnackbar("pro.x.com does not support UI elements just yet.");
-    return;
-  }
-
-  var XHookNavElement = null;
-
-  const MORETARGET =
-    "[aria-label='More menu items'],[data-testid='AppTabBar_More_Menu']";
-
-  var XHookBtnElementcatcher = new MutationObserver(function (mutations) {
-    for (const mutation of mutations) {
-      if (mutation.type != "childList") continue;
-      if (mutation.target.querySelector(MORETARGET) && !XHookNavElement) {
-        XHookNavElement = mutation.target;
-        ulog("Found target");
-        XHookBtnElementcatcher.disconnect();
-        setupSnackbar();
-        const moreTarget = mutation.target.querySelector(MORETARGET).parentNode;
-        moreTarget.insertAdjacentHTML("beforeend", XHookBlock);
-        document
-          .querySelector("#tweebDL")
-          .addEventListener("click", function () {
-            unsafeWindow.TweebDownload();
-          });
-        document
-          .querySelector("#tweebArchive")
-          .addEventListener("click", function () {
-            unsafeWindow.TweebArchive();
-          });
-        document
-          .querySelector("#tweebWipe")
-          .addEventListener("click", function () {
-            unsafeWindow.TweebWipeArchive();
-          });
-        document
-          .querySelector("#tweebScroll")
-          .addEventListener("click", function () {
-            unsafeWindow.TweebScroll();
-          });
-        document
-          .querySelector("#tweebScrollRef")
-          .addEventListener("click", function () {
-            unsafeWindow.TweebScrollWRef();
-          });
-      }
-    }
-  });
-
-  XHookBtnElementcatcher.observe(document, {
-    childList: true,
-    subtree: true,
-  });
+  setupTweebUI();
 }
 
 /*
-  OldTwitter
+  >: Floating Shadow DOM UI + Snackbar
 */
 
-const versioning = GM_info.script.version;
-
-const oldTwitterButtons = `<br><br><div>
-    <span><a href="https://github.com/Ristellise/Tweeb.user.js">Tweeb.user.js</a> [OldTwitter Hook]
-    v${versioning}</span>.<br>
-    <a href="#none" class="tweebDL">Download Session</a><br>
-    <a href="#none" class="tweebArchive">Download Archive</a><br>
-    <a href="#none" class="tweebScroll">Scroll Timeline</a><br>
-    <a href="#none" class="tweebWipe">Scroll Timeline with reference</a><br>
-</div>`;
-
-var OLD_TWITTER_HOOKED = false;
-
-function on_old_twitter_message(params) {
-  if (params.data.type != "OLDTWITTER_REQUEST_LOAD") return;
-  ulog("Detected OldTwitterMessage", params.data);
-  const pathName = params.data.url;
-  if (!OLD_TWITTER_HOOKED) {
-    OLD_TWITTER_HOOKED = true;
-    hookOldTwitterTimelineData();
-  }
-  if (
-    pathName.endsWith("HomeLatestTimeline") ||
-    pathName.endsWith("HomeTimeline") ||
-    pathName.endsWith("UserTweets") ||
-    pathName.endsWith("UserTweetsAndReplies") ||
-    pathName.endsWith("SearchTimeline") ||
-    pathName.endsWith("UserMedia") ||
-    pathName.endsWith("TweetDetail")
-  ) {
-    const timer = Date.now();
-    timelineExtractor(params.data.body, true);
-    ulog(
-      "[timelineExtractor]",
-      `Took: ${(Date.now() - timer) / 1000}s to complete.`,
-    );
-  }
-}
-
-function hookOldTwitterTimelineData() {
-  setupSnackbar();
-  const node = document.querySelector("body#injected-body");
-  node
-    .querySelector("#about-left")
-    .insertAdjacentHTML("beforeend", oldTwitterButtons);
-  node
-    .querySelector("#about-right")
-    .insertAdjacentHTML("beforeend", oldTwitterButtons);
-  document
-    .querySelectorAll(
-      "a.tweebDL, a.tweebArchive, a.tweebWipe, a.tweebScroll, a.tweebScrollRef",
-    )
-    .forEach((m) => {
-      if (m.classList.contains("tweebDL")) {
-        m.addEventListener("click", function () {
-          unsafeWindow.TweebDownload();
-        });
-      } else if (m.classList.contains("tweebArchive")) {
-        m.addEventListener("click", function () {
-          unsafeWindow.TweebArchive();
-        });
-      } else if (m.classList.contains("tweebWipe")) {
-        m.addEventListener("click", function () {
-          unsafeWindow.TweebWipeArchive();
-        });
-      } else if (m.classList.contains("tweebScroll")) {
-        m.addEventListener("click", function () {
-          unsafeWindow.TweebScroll();
-        });
-      } else if (m.classList.contains("tweebScrollRef")) {
-        m.addEventListener("click", function () {
-          unsafeWindow.TweebScrollWRef();
-        });
-      }
-    });
-}
-
-function hook_old_twitter_ext() {
-  unsafeWindow.addEventListener("message", on_old_twitter_message);
-}
-
-/*
-  >: Snackbar
-*/
-
-const snackStyle = `<style> #tweebSnackbar {   visibility: hidden;   min-width: 250px;   margin-left: -125px;   background-color: #333;   color: #fff;   text-align: center;   border-radius: 2px;   padding: 16px;   position: fixed;   z-index: 1;   left: 50%;   bottom: 30px;   font-size: 17px; }  #tweebSnackbar.show {   visibility: visible;   -webkit-animation: fadein 0.5s, fadeout 0.5s 2.5s;   animation: fadein 0.5s, fadeout 0.5s 2.5s; }  @-webkit-keyframes fadein {   from {bottom: 0; opacity: 0;}    to {bottom: 30px; opacity: 1;} }  @keyframes fadein {   from {bottom: 0; opacity: 0;}   to {bottom: 30px; opacity: 1;} }  @-webkit-keyframes fadeout {   from {bottom: 30px; opacity: 1;}    to {bottom: 0; opacity: 0;} }  @keyframes fadeout {   from {bottom: 30px; opacity: 1;}   to {bottom: 0; opacity: 0;} } </style>`;
-const snackContent = `<div id="tweebSnackbar">...</div>`;
-var GsnackElement = null;
-
-function setupSnackbar() {
-  const body = document.querySelector("body");
-  body.insertAdjacentHTML("beforeend", snackStyle);
-  body.insertAdjacentHTML("beforeend", snackContent);
-  const snackElement = document.querySelector("#tweebSnackbar");
-  if (snackElement) {
-    GsnackElement = snackElement;
-  }
-}
-
-var GsnackhideTimeout = null;
+let tweebUI = null;
+let pendingSnackbar = null;
+let GsnackhideTimeout = null;
 
 function triggerSnackbar(text) {
-  if (GsnackElement) {
-    GsnackElement.textContent = text;
-    if (GsnackhideTimeout) {
-      clearTimeout(GsnackhideTimeout);
-      GsnackhideTimeout = null;
-    } else {
-      GsnackElement.className = "show";
+  if (!tweebUI?.snack) {
+    pendingSnackbar = text;
+    return;
+  }
+  const el = tweebUI.snack;
+  el.textContent = text;
+  el.classList.add("show");
+  if (GsnackhideTimeout) clearTimeout(GsnackhideTimeout);
+  GsnackhideTimeout = setTimeout(() => {
+    el.classList.remove("show");
+    GsnackhideTimeout = null;
+  }, 3000);
+  tweebUI.sync();
+}
+
+function setupTweebUI() {
+  if (tweebUI) return;
+
+  const mount = () => {
+    if (tweebUI || !document.body) return;
+
+    const host = document.createElement("div");
+    host.id = "tweeb-ui-host";
+    host.style.cssText =
+      "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+
+    const shadow = host.attachShadow({ mode: "open" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      :host {
+        all: initial;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      }
+      * { box-sizing: border-box; }
+
+      .wrap {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 8px;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      .snack {
+        pointer-events: none;
+        max-width: 280px;
+        padding: 8px 12px;
+        border-radius: 10px;
+        background: rgba(22, 24, 28, 0.96);
+        border: 1px solid rgba(139, 223, 254, 0.35);
+        color: #e7e9ea;
+        font-size: 12.5px;
+        line-height: 1.35;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+        opacity: 0;
+        transform: translateY(6px);
+        transition: opacity 0.18s ease, transform 0.18s ease;
+      }
+      .snack.show {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      .pill {
+        pointer-events: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 13px;
+        border-radius: 999px;
+        background: rgba(15, 20, 25, 0.92);
+        backdrop-filter: blur(10px);
+        border: 1px solid #2f3336;
+        color: #e7e9ea;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+        transition: border-color 0.15s, background 0.15s;
+      }
+      .pill:hover {
+        border-color: #8bdffe;
+        background: rgba(22, 24, 28, 0.98);
+      }
+
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #8bdffe;
+        flex-shrink: 0;
+      }
+      .dot.scrolling {
+        background: #00ba7c;
+        box-shadow: 0 0 0 0 rgba(0, 186, 124, 0.7);
+        animation: pulse 1.4s infinite;
+      }
+      @keyframes pulse {
+        0%   { box-shadow: 0 0 0 0 rgba(0, 186, 124, 0.7); }
+        70%  { box-shadow: 0 0 0 7px rgba(0, 186, 124, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(0, 186, 124, 0); }
+      }
+
+      .badge {
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: rgba(139, 223, 254, 0.14);
+        color: #8bdffe;
+        font-size: 11.5px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .panel {
+        pointer-events: auto;
+        width: 232px;
+        border-radius: 14px;
+        background: rgba(15, 20, 25, 0.94);
+        backdrop-filter: blur(12px);
+        border: 1px solid #2f3336;
+        color: #e7e9ea;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+        overflow: hidden;
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 12px;
+        border-bottom: 1px solid #2f3336;
+        cursor: grab;
+      }
+      .header:active { cursor: grabbing; }
+
+      .title {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 13px;
+        font-weight: 700;
+        color: #8bdffe;
+      }
+
+      .min-btn {
+        all: unset;
+        width: 24px;
+        height: 24px;
+        border-radius: 6px;
+        display: grid;
+        place-items: center;
+        color: #71767b;
+        font-size: 16px;
+        cursor: pointer;
+      }
+      .min-btn:hover {
+        background: rgba(255, 255, 255, 0.08);
+        color: #e7e9ea;
+      }
+
+      .stats {
+        display: flex;
+        justify-content: space-between;
+        padding: 7px 12px;
+        font-size: 11.5px;
+        color: #8b98a5;
+        border-bottom: 1px solid rgba(47, 51, 54, 0.65);
+        font-variant-numeric: tabular-nums;
+      }
+      .stats strong { color: #e7e9ea; font-weight: 600; }
+
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 10px;
+      }
+
+      .row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+
+      .btn {
+        all: unset;
+        box-sizing: border-box;
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #1d2228;
+        border: 1px solid #2f3336;
+        color: #e7e9ea;
+        font-size: 12px;
+        font-weight: 600;
+        text-align: center;
+        cursor: pointer;
+        transition: background 0.14s, border-color 0.14s, color 0.14s;
+      }
+      .btn:hover {
+        background: #272d35;
+        border-color: #4a5158;
+      }
+      .btn:active { transform: scale(0.98); }
+
+      .btn.primary {
+        background: rgba(139, 223, 254, 0.14);
+        border-color: rgba(139, 223, 254, 0.35);
+        color: #8bdffe;
+      }
+      .btn.primary:hover {
+        background: rgba(139, 223, 254, 0.24);
+      }
+
+      .btn.active {
+        background: rgba(0, 186, 124, 0.18);
+        border-color: rgba(0, 186, 124, 0.55);
+        color: #00ba7c;
+      }
+
+      .btn.danger {
+        color: #f4212e;
+        background: rgba(244, 33, 46, 0.08);
+        border-color: rgba(244, 33, 46, 0.25);
+      }
+      .btn.danger:hover {
+        background: rgba(244, 33, 46, 0.18);
+        border-color: rgba(244, 33, 46, 0.5);
+      }
+
+      .hidden { display: none !important; }
+    `;
+
+    const wrap = document.createElement("div");
+    wrap.className = "wrap";
+    wrap.innerHTML = `
+      <div class="snack" id="snack"></div>
+
+      <button class="pill" id="pill" title="Open Tweeb">
+        <span class="dot" id="pillDot"></span>
+        <span>Tweeb</span>
+        <span class="badge" id="pillCount">0</span>
+      </button>
+
+      <div class="panel hidden" id="panel">
+        <div class="header" id="dragHandle">
+          <div class="title">
+            <span class="dot" id="panelDot"></span>
+            <span>Tweeb</span>
+          </div>
+          <button class="min-btn" id="minBtn" title="Minimize">−</button>
+        </div>
+
+        <div class="stats">
+          <span>Tweets: <strong id="statTweets">0</strong></span>
+          <span>Media: <strong id="statMedia">0</strong></span>
+        </div>
+
+        <div class="actions">
+          <div class="row">
+            <button class="btn primary" id="tweebDL">DL Session</button>
+            <button class="btn" id="tweebArchive">DL Archive</button>
+          </div>
+          <div class="row">
+            <button class="btn" id="tweebScroll">Auto Scroll</button>
+            <button class="btn" id="tweebScrollRef">Scroll [Ref]</button>
+          </div>
+          <button class="btn danger" id="tweebWipe">Wipe Session &amp; Archive</button>
+        </div>
+      </div>
+    `;
+
+    shadow.appendChild(style);
+    shadow.appendChild(wrap);
+    document.body.appendChild(host);
+
+    const $ = (id) => shadow.getElementById(id);
+    const pill = $("pill");
+    const panel = $("panel");
+    const snack = $("snack");
+    const pillDot = $("pillDot");
+    const panelDot = $("panelDot");
+    const pillCount = $("pillCount");
+    const statTweets = $("statTweets");
+    const statMedia = $("statMedia");
+    const btnScroll = $("tweebScroll");
+
+    // Restore collapsed state & saved position
+    let collapsed = GM_getValue("tweeb_ui_collapsed", true);
+    const savedPos = GM_getValue("tweeb_ui_pos", null);
+    if (savedPos && typeof savedPos.right === "number" && typeof savedPos.bottom === "number") {
+      wrap.style.right = `${Math.max(8, Math.min(savedPos.right, window.innerWidth - 120))}px`;
+      wrap.style.bottom = `${Math.max(8, Math.min(savedPos.bottom, window.innerHeight - 60))}px`;
     }
-    GsnackhideTimeout = setTimeout(function () {
-      GsnackElement.className = GsnackElement.className.replace("show", "");
-      GsnackhideTimeout = null;
-    }, 3000);
+
+    function applyCollapsed() {
+      pill.classList.toggle("hidden", !collapsed);
+      panel.classList.toggle("hidden", collapsed);
+    }
+    applyCollapsed();
+
+    function setCollapsed(next) {
+      collapsed = next;
+      GM_setValue("tweeb_ui_collapsed", collapsed);
+      applyCollapsed();
+    }
+
+    // Drag support for both the panel header and the collapsed pill
+    function makeDraggable(handle, onClickIfNotDragged) {
+      let dragging = false;
+      let moved = false;
+      let startX = 0, startY = 0, origRight = 18, origBottom = 18;
+
+      handle.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || e.target.closest("#minBtn")) return;
+        dragging = true;
+        moved = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        const rect = wrap.getBoundingClientRect();
+        origRight = window.innerWidth - rect.right;
+        origBottom = window.innerHeight - rect.bottom;
+        handle.setPointerCapture(e.pointerId);
+      });
+
+      handle.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) > 5) moved = true;
+        if (!moved) return;
+
+        const rect = wrap.getBoundingClientRect();
+        const maxRight = Math.max(8, window.innerWidth - rect.width - 8);
+        const maxBottom = Math.max(8, window.innerHeight - rect.height - 8);
+        const r = Math.min(maxRight, Math.max(8, origRight - dx));
+        const b = Math.min(maxBottom, Math.max(8, origBottom - dy));
+        wrap.style.right = `${r}px`;
+        wrap.style.bottom = `${b}px`;
+      });
+
+      handle.addEventListener("pointerup", (e) => {
+        if (!dragging) return;
+        dragging = false;
+        handle.releasePointerCapture(e.pointerId);
+        if (moved) {
+          const rect = wrap.getBoundingClientRect();
+          GM_setValue("tweeb_ui_pos", {
+            right: Math.round(window.innerWidth - rect.right),
+            bottom: Math.round(window.innerHeight - rect.bottom),
+          });
+        } else if (onClickIfNotDragged) {
+          onClickIfNotDragged();
+        }
+      });
+    }
+
+    makeDraggable(pill, () => setCollapsed(false));
+    makeDraggable($("dragHandle"));
+    $("minBtn").addEventListener("click", () => setCollapsed(true));
+
+    // Wire up buttons to existing functions
+    $("tweebDL").addEventListener("click", () => unsafeWindow.TweebDownload());
+    $("tweebArchive").addEventListener("click", () => unsafeWindow.TweebArchive());
+    $("tweebWipe").addEventListener("click", () => {
+      unsafeWindow.TweebWipeArchive();
+      sync();
+    });
+    btnScroll.addEventListener("click", () => {
+      unsafeWindow.TweebScroll();
+      sync();
+    });
+    $("tweebScrollRef").addEventListener("click", () => {
+      unsafeWindow.TweebScrollWRef();
+      sync();
+    });
+
+    // Lightweight UI state sync (only touches DOM when values change)
+    let lastTweets = -1;
+    let lastMedia = -1;
+    let lastScrolling = null;
+
+    function sync() {
+      // Re-attach if X's hydration ever replaces/clears body children
+      if (!host.isConnected && document.body) {
+        document.body.appendChild(host);
+      }
+
+      const tweets = sessionTweetStore ? Object.values(sessionTweetStore) : [];
+      const tCount = tweets.length;
+      const mCount = tweets.reduce((acc, t) => acc + (t?.media?.length || 0), 0);
+      const isScrolling = Boolean(scrollData?.[0]);
+
+      if (tCount !== lastTweets) {
+        lastTweets = tCount;
+        pillCount.textContent = String(tCount);
+        statTweets.textContent = String(tCount);
+      }
+      if (mCount !== lastMedia) {
+        lastMedia = mCount;
+        statMedia.textContent = String(mCount);
+      }
+      if (isScrolling !== lastScrolling) {
+        lastScrolling = isScrolling;
+        pillDot.classList.toggle("scrolling", isScrolling);
+        panelDot.classList.toggle("scrolling", isScrolling);
+        btnScroll.classList.toggle("active", isScrolling);
+        btnScroll.textContent = isScrolling ? "Stop Scroll" : "Auto Scroll";
+      }
+    }
+
+    tweebUI = { host, shadow, snack, sync };
+    sync();
+    setInterval(sync, 500);
+
+    // Flush any snackbar triggered during document-start SSR hydration
+    if (pendingSnackbar) {
+      const msg = pendingSnackbar;
+      pendingSnackbar = null;
+      triggerSnackbar(msg);
+    }
+  };
+
+  if (document.body) {
+    mount();
+  } else {
+    document.addEventListener("DOMContentLoaded", mount, { once: true });
   }
 }
 
@@ -2248,11 +2525,138 @@ function DoomScroller() {
   }
 }
 
+// TSR Injection.
+
+function HookDollarStore() {
+  const seen = new WeakSet();
+  const wrappedStreams = new WeakSet();
+
+  const keyToName = new Map();     // full key -> operation name
+  const queryIdToName = new Map(); // Relay queryId prefix -> operation name
+  const reqIdToName = new Map();   // `${scope}:${requestId}` -> operation name
+
+  function parseRelayKey(key) {
+    const braceIdx = key.indexOf('{');
+    if (braceIdx === -1) return { queryId: key, variables: null };
+
+    const queryId = key.slice(0, braceIdx);
+    let variables = null;
+    try {
+      variables = JSON.parse(key.slice(braceIdx));
+    } catch { }
+    return { queryId, variables };
+  }
+
+  function onRelayChunk(chunk, scope) {
+    if (!chunk || typeof chunk !== 'object' || seen.has(chunk)) return;
+
+    const hasKey = typeof chunk.key === 'string';
+    const hasName = typeof chunk.name === 'string';
+    const hasResult = Boolean(chunk.result && typeof chunk.result.value === 'string');
+
+    ulog(chunk)
+
+    if (!hasKey && !hasResult) return;
+    seen.add(chunk);
+
+    const { queryId, variables } = hasKey ? parseRelayKey(chunk.key) : { queryId: null, variables: null };
+
+    // 1. Register name from `kind: 0` chunks: { kind: 0, requestId, key, name }
+    if (hasName) {
+      if (hasKey) {
+        keyToName.set(chunk.key, chunk.name);
+        if (queryId) queryIdToName.set(queryId, chunk.name);
+      }
+      if (chunk.requestId != null) {
+        reqIdToName.set(`${scope}:${chunk.requestId}`, chunk.name);
+      }
+    }
+
+
+    // 2. Process result from `kind: 1` chunks: { kind: 1, requestId, key, result: { kind: 0, value } }
+    if (hasKey && hasResult) {
+      const name =
+        chunk.name ??
+        keyToName.get(chunk.key) ??
+        reqIdToName.get(`${scope}:${chunk.requestId}`) ??
+        (queryId ? queryIdToName.get(queryId) : undefined) ??
+        null;
+
+      try {
+        const json = JSON.parse(chunk.result.value);
+        const realPath = `/graphql/${queryId}/${name}`
+        ulog("XSSR CHECK", isParsable(realPath), name)
+        if (isParsable(realPath)) {
+          ulog('[X SSR Prefill]', {
+            name,
+            queryId,
+            variables,
+            chunk,
+            data: json,
+          });
+          timelineExtractor(json)
+        }
+      } catch {
+      }
+    }
+  }
+
+  function wrapRefTable(table, scope) {
+    return new Proxy(table, {
+      set(target, prop, value, receiver) {
+        // 1. Wrap Seroval stream objects (e.g. $R[60]) to catch .next(chunk) calls
+        if (value && typeof value === 'object' && typeof value.next === 'function' && !wrappedStreams.has(value)) {
+          wrappedStreams.add(value);
+          try {
+            const origNext = value.next;
+            value.next = function (chunk) {
+              onRelayChunk(chunk, scope);
+              return origNext.apply(this, arguments);
+            };
+          } catch { }
+        }
+
+        // 2. Inspect values assigned directly to $R[index] (e.g. $R[55], $R[56], $R[61])
+        onRelayChunk(value, scope);
+
+        return Reflect.set(target, prop, value, receiver);
+      },
+    });
+  }
+
+  // Intercept (self.$R = self.$R || {})["tsr"] = []
+  const scopes = {};
+  const rootProxy = new Proxy(scopes, {
+    set(target, scope, value, receiver) {
+      if (Array.isArray(value)) {
+        value = wrapRefTable(value, String(scope));
+      }
+      return Reflect.set(target, scope, value, receiver);
+    },
+  });
+
+  Object.defineProperty(unsafeWindow, '$R', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return rootProxy;
+    },
+    set(val) {
+      if (val && typeof val === 'object' && val !== rootProxy) {
+        for (const [k, v] of Object.entries(val)) {
+          rootProxy[k] = v;
+        }
+      }
+    },
+  });
+}
+
 (function () {
   "use strict";
+  ulog("Hook Dollar Store");
+  HookDollarStore();
   ulog("Injecting xhooks...");
   hook_regular_twitter();
-  hook_old_twitter_ext();
   ulog("xhooks done! Preparing other functions...");
 
   // [Util] Any Twitter: Count total media
